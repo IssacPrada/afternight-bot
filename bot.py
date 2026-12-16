@@ -61,6 +61,7 @@ class AfternightBot(commands.Bot):
             "cogs.steal",
             "cogs.tiktok",
             "cogs.faction_apps",
+            "cogs.main_group",
         ]:
             try:
                 await self.load_extension(cog)
