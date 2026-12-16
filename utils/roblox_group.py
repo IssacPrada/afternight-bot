@@ -3,6 +3,7 @@ utils/roblox_group.py — Roblox group management via .ROBLOSECURITY cookie
 """
 import aiohttp
 import os
+import Optional
 
 COOKIE   = os.getenv("ROBLOX_SECURITY_COOKIE")
 GROUP_ID = int(os.getenv("ROBLOX_GROUP_ID", "127271910"))
