@@ -3,25 +3,36 @@ utils/roblox_group.py — Roblox group management via .ROBLOSECURITY cookie
 """
 import aiohttp
 import os
-import optional
+from typing import Optional
 
-COOKIE   = os.getenv("ROBLOX_SECURITY_COOKIE")
-GROUP_ID = int(os.getenv("ROBLOX_GROUP_ID", "127271910"))
-
-HEADERS = {
-    "Cookie": f".ROBLOSECURITY={COOKIE}",
-    "Content-Type": "application/json",
-}
+FACTIONS_GROUP_ID = 127271910
+MAIN_GROUP_ID = 1024076883
 
 
-async def get_xcsrf_token() -> str:
-    """Get a fresh XCSRF token required for POST/DELETE requests."""
-    async with aiohttp.ClientSession() as session:
-        async with session.post(
-            "https://auth.roblox.com/v2/logout",
-            headers=HEADERS
-        ) as resp:
-            return resp.headers.get("x-csrf-token", "")
+def _get_cookie() -> str:
+    return (os.getenv("ROBLOX_SECURITY_COOKIE") or "").strip()
+
+
+def _get_group_id() -> int:
+    # Explicitly check ROBLOX_FACTIONS_GROUP_ID first, then ROBLOX_GROUP_ID, defaulting to 127271910
+    raw = os.getenv("ROBLOX_FACTIONS_GROUP_ID") or os.getenv("ROBLOX_GROUP_ID") or str(FACTIONS_GROUP_ID)
+    return int(raw.strip())
+
+
+def _base_headers() -> dict:
+    return {
+        "Cookie": f".ROBLOSECURITY={_get_cookie()}",
+        "Content-Type": "application/json",
+    }
+
+
+async def get_xcsrf_token(session: aiohttp.ClientSession) -> str:
+    """Get a fresh XCSRF token required for POST/DELETE/PATCH requests."""
+    async with session.post(
+        "https://auth.roblox.com/v2/logout",
+        headers=_base_headers(),
+    ) as resp:
+        return resp.headers.get("x-csrf-token", "")
 
 
 async def get_roblox_user_id(username: str) -> int | None:
@@ -30,7 +41,7 @@ async def get_roblox_user_id(username: str) -> int | None:
         async with session.post(
             "https://users.roblox.com/v1/usernames/users",
             json={"usernames": [username], "excludeBannedUsers": False},
-            headers=HEADERS
+            headers={"Content-Type": "application/json"},
         ) as resp:
             if resp.status != 200:
                 return None
@@ -39,38 +50,77 @@ async def get_roblox_user_id(username: str) -> int | None:
             return users[0]["id"] if users else None
 
 
+async def get_user_group_role(session: aiohttp.ClientSession, user_id: int, group_id: int) -> dict | None:
+    """Return the user's role dict in the target group, or None if they aren't in the group."""
+    async with session.get(
+        f"https://groups.roblox.com/v2/users/{user_id}/groups/roles",
+        headers=_base_headers(),
+    ) as resp:
+        if resp.status != 200:
+            return None
+        data = await resp.json()
+        for entry in data.get("data", []):
+            if entry.get("group", {}).get("id") == group_id:
+                return entry.get("role")
+        return None
+
+
 async def exile_from_group(roblox_username: str) -> tuple[bool, str]:
     """
-    Exile (kick) a user from the Roblox group.
+    Exile (kick) a user from the Roblox factions group.
     Returns (success, message).
     """
-    if not COOKIE:
-        return False, "ROBLOX_SECURITY_COOKIE is not set in .env"
+    cookie = _get_cookie()
+    if not cookie:
+        return False, "ROBLOX_SECURITY_COOKIE is not set."
+
+    group_id = _get_group_id()
 
     user_id = await get_roblox_user_id(roblox_username)
     if not user_id:
         return False, f"Could not find Roblox user: `{roblox_username}`"
 
     try:
-        token = await get_xcsrf_token()
-        headers = {**HEADERS, "x-csrf-token": token}
-
         async with aiohttp.ClientSession() as session:
+            current_role = await get_user_group_role(session, user_id, group_id)
+            if not current_role:
+                return False, (
+                    f"`{roblox_username}` (`{user_id}`) was not found in group `{group_id}`. "
+                    f"(Check if `ROBLOX_GROUP_ID` in Railway is set to an old group ID!)"
+                )
+
+            token = await get_xcsrf_token(session)
+            if not token:
+                return False, "Failed to get x-csrf-token — `.ROBLOSECURITY` cookie may be expired or invalid."
+
+            headers = {**_base_headers(), "x-csrf-token": token}
+
             async with session.delete(
-                f"https://groups.roblox.com/v1/groups/{GROUP_ID}/users/{user_id}",
-                headers=headers
+                f"https://groups.roblox.com/v1/groups/{group_id}/users/{user_id}",
+                headers=headers,
             ) as resp:
                 if resp.status == 200:
-                    return True, f"✅ `{roblox_username}` has been exiled from the group."
-                else:
+                    return True, (
+                        f"✅ `{roblox_username}` (was `{current_role.get('name')}`) "
+                        f"has been exiled from group `{group_id}`."
+                    )
+
+                if "rblx-challenge-id" in resp.headers:
+                    return False, (
+                        "❌ Roblox triggered a 2-Step Verification / Security Challenge on the bot account. "
+                        "Use a Roblox Open Cloud API Key or a bot account without challenge prompts."
+                    )
+
+                try:
                     error = await resp.json()
-                    msg = error.get("errors", [{}])[0].get("message", "Unknown error")
-                    return False, f"❌ Roblox API error: {msg}"
+                    msg = error.get("errors", [{}])[0].get("message", f"HTTP {resp.status}")
+                except Exception:
+                    msg = f"HTTP {resp.status}"
+
+                return False, f"❌ Roblox API error (HTTP {resp.status}, group `{group_id}`): {msg}"
 
     except Exception as e:
         return False, f"❌ Exception: {str(e)}"
-
-MAIN_GROUP_ID = 1024076883
 
 
 async def resolve_roblox_user(identifier: str) -> tuple[Optional[int], Optional[str]]:
