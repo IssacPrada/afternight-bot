@@ -68,3 +68,112 @@ async def exile_from_group(roblox_username: str) -> tuple[bool, str]:
 
     except Exception as e:
         return False, f"❌ Exception: {str(e)}"
+
+MAIN_GROUP_ID = 1024076883
+
+
+async def resolve_roblox_user(identifier: str) -> tuple[Optional[int], Optional[str]]:
+    """Accept either a numeric Roblox user ID or a Roblox username and return (user_id, username)."""
+    raw = (identifier or "").strip()
+    if not raw:
+        return None, None
+
+    async with aiohttp.ClientSession() as session:
+        if raw.isdigit():
+            uid = int(raw)
+            async with session.get(f"https://users.roblox.com/v1/users/{uid}") as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    return uid, data.get("name", str(uid))
+            return None, None
+
+        async with session.post(
+            "https://users.roblox.com/v1/usernames/users",
+            json={"usernames": [raw], "excludeBannedUsers": False},
+            headers={"Content-Type": "application/json"},
+        ) as resp:
+            if resp.status != 200:
+                return None, None
+            data = await resp.json()
+            users = data.get("data", [])
+            if not users:
+                return None, None
+            return int(users[0]["id"]), users[0]["name"]
+
+
+async def set_group_rank_by_number(
+    roblox_identifier: str,
+    target_rank: int,
+    group_id: int = MAIN_GROUP_ID,
+) -> tuple[bool, str]:
+    """
+    Set a user's rank in the specified Roblox group by rank number (1-254).
+    Accepts either a Roblox username or Roblox user ID.
+    """
+    cookie = _get_cookie()
+    if not cookie:
+        return False, "ROBLOX_SECURITY_COOKIE is not set."
+
+    user_id, resolved_name = await resolve_roblox_user(roblox_identifier)
+    if not user_id:
+        return False, f"Could not find Roblox user `{roblox_identifier}`."
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            # 1. Verify user is currently in the main group
+            current_role = await get_user_group_role(session, user_id, group_id)
+            if not current_role:
+                return False, f"`{resolved_name}` (`{user_id}`) is not currently in group `{group_id}`."
+
+            # 2. Fetch group roles to map target_rank (e.g., 254) -> Roblox internal roleId
+            async with session.get(
+                f"https://groups.roblox.com/v1/groups/{group_id}/roles",
+                headers=_base_headers(),
+            ) as roles_resp:
+                if roles_resp.status != 200:
+                    return False, f"Failed to fetch roles for group `{group_id}` (HTTP {roles_resp.status})."
+                roles_data = await roles_resp.json()
+
+            matched_role = next(
+                (r for r in roles_data.get("roles", []) if int(r.get("rank", -1)) == int(target_rank)),
+                None,
+            )
+            if not matched_role:
+                return False, f"No role with rank `{target_rank}` exists in group `{group_id}`."
+
+            role_id = int(matched_role["id"])
+            role_name = matched_role["name"]
+
+            if int(current_role.get("id", -1)) == role_id:
+                return False, f"`{resolved_name}` already holds **{role_name}** (Rank `{target_rank}`)."
+
+            # 3. Get X-CSRF-Token and PATCH the user's roleId
+            token = await get_xcsrf_token(session)
+            if not token:
+                return False, "Failed to get x-csrf-token — `.ROBLOSECURITY` cookie may be expired."
+
+            headers = {**_base_headers(), "x-csrf-token": token}
+            async with session.patch(
+                f"https://groups.roblox.com/v1/groups/{group_id}/users/{user_id}",
+                json={"roleId": role_id},
+                headers=headers,
+            ) as patch_resp:
+                if patch_resp.status == 200:
+                    return True, (
+                        f"Updated `{resolved_name}` (`{user_id}`) from **{current_role.get('name')}** "
+                        f"to **{role_name}** (Rank `{target_rank}`)."
+                    )
+
+                if "rblx-challenge-id" in patch_resp.headers:
+                    return False, "Roblox triggered a 2-Step Verification challenge on the bot account."
+
+                try:
+                    err = await patch_resp.json()
+                    msg = err.get("errors", [{}])[0].get("message", f"HTTP {patch_resp.status}")
+                except Exception:
+                    msg = f"HTTP {patch_resp.status}"
+
+                return False, f"Roblox API error (HTTP {patch_resp.status}): {msg}"
+
+    except Exception as exc:
+        return False, f"Exception: {exc}"
