@@ -348,9 +348,9 @@ class ModerationCog(commands.Cog):
 
     # ── /ban ──────────────────────────────────────────────────────────────────
 
-    @app_commands.command(name="ban", description="Ban a member from the server.")
+   @app_commands.command(name="ban", description="Ban a user from the server (works even if they left).")
     @app_commands.describe(
-        user="The member to ban",
+        user="The member or Discord User ID to ban",
         reason="Reason for the ban",
         evidence="Evidence link(s)",
         temporary="Is this a temporary ban?",
@@ -364,7 +364,7 @@ class ModerationCog(commands.Cog):
         app_commands.Choice(name="No — Permanent Ban",  value="no"),
     ])
     async def ban(self, interaction: discord.Interaction,
-                  user: discord.Member, reason: str, temporary: str,
+                  user: discord.User, reason: str, temporary: str,
                   evidence: str = "None provided", unban_date: str = None,
                   delete_days: int = 0,
                   attachment1: discord.Attachment = None,
@@ -372,11 +372,14 @@ class ModerationCog(commands.Cog):
         await interaction.response.defer()
 
         actor = interaction.user
+        guild = interaction.guild
+        member = guild.get_member(user.id)
+
         if not is_admin(actor):
             return await interaction.followup.send("❌ Only Admins or above may ban.", ephemeral=True)
-        if user == actor:
+        if user.id == actor.id:
             return await interaction.followup.send("❌ You cannot ban yourself.", ephemeral=True)
-        if user.top_role >= interaction.guild.me.top_role:
+        if member and member.top_role >= guild.me.top_role:
             return await interaction.followup.send("❌ I cannot ban this user.", ephemeral=True)
         if temporary == "yes" and not unban_date:
             return await interaction.followup.send("❌ Provide an unban date for a temp ban.", ephemeral=True)
@@ -385,32 +388,38 @@ class ModerationCog(commands.Cog):
 
         attachments   = [a for a in [attachment1, attachment2] if a]
         evidence_full = format_evidence(evidence, attachments)
-        guild         = interaction.guild
         is_temp       = temporary == "yes"
         ban_type_str  = f"Temporary — Unban: **{unban_date}**" if is_temp else "Permanent"
 
-        try:
-            dm = discord.Embed(title="🔨 You Have Been Banned", color=discord.Color.red(), timestamp=discord.utils.utcnow())
-            dm.description = (
-                f"You have been **{'temporarily' if is_temp else 'permanently'} banned** from **Afternight Legacies**.\n\n"
-                f"**Reason:** {reason}\n"
-            )
-            if is_temp:
-                dm.description += f"**Unban Date:** {unban_date}\n\n"
-            else:
-                dm.description += "\n"
-            dm.description += f"Appeal here:\n{APPEAL_SERVER}"
-            dm.set_footer(text="Afternight Moderation")
-            await user.send(embed=dm)
-        except discord.Forbidden:
-            pass
+        # Only attempt to DM if they are currently in the server
+        if member:
+            try:
+                dm = discord.Embed(title="🔨 You Have Been Banned", color=discord.Color.red(), timestamp=discord.utils.utcnow())
+                dm.description = (
+                    f"You have been **{'temporarily' if is_temp else 'permanently'} banned** from **Afternight Legacies**.\n\n"
+                    f"**Reason:** {reason}\n"
+                )
+                if is_temp:
+                    dm.description += f"**Unban Date:** {unban_date}\n\n"
+                else:
+                    dm.description += "\n"
+                dm.description += f"Appeal here:\n{APPEAL_SERVER}"
+                dm.set_footer(text="Afternight Moderation")
+                await member.send(embed=dm)
+            except discord.Forbidden:
+                pass
 
-        await guild.ban(user, reason=f"{reason} | Banned by {actor}", delete_message_days=delete_days)
+        await guild.ban(
+            discord.Object(id=user.id),
+            reason=f"{reason} | Banned by {actor}",
+            delete_message_seconds=delete_days * 86400,
+        )
 
         if is_temp:
             await self.bot.db.add_temp_ban(str(user.id), str(guild.id), unban_date, reason, str(actor.id))
 
-        log_embed = discord.Embed(title="🔨 Member Banned", color=discord.Color.red(), timestamp=discord.utils.utcnow())
+        status_label = "Member Banned" if member else "User Banned (Not in Server)"
+        log_embed = discord.Embed(title=f"🔨 {status_label}", color=discord.Color.red(), timestamp=discord.utils.utcnow())
         log_embed.set_thumbnail(url=user.display_avatar.url)
         log_embed.add_field(name="Discord ID",        value=f"{user.mention} (`{user.id}`)", inline=False)
         log_embed.add_field(name="Reason",            value=reason,                          inline=False)
@@ -424,10 +433,10 @@ class ModerationCog(commands.Cog):
         if log_channel:
             await log_channel.send(embed=log_embed)
 
-        confirm = discord.Embed(title="✅ Member Banned", color=discord.Color.red(), timestamp=discord.utils.utcnow())
-        confirm.add_field(name="Member", value=user.mention,  inline=True)
-        confirm.add_field(name="Reason", value=reason,        inline=True)
-        confirm.add_field(name="Type",   value=ban_type_str,  inline=True)
+        confirm = discord.Embed(title=f"✅ {status_label}", color=discord.Color.red(), timestamp=discord.utils.utcnow())
+        confirm.add_field(name="User",   value=f"{user.mention} (`{user.id}`)", inline=True)
+        confirm.add_field(name="Reason", value=reason,                          inline=True)
+        confirm.add_field(name="Type",   value=ban_type_str,                    inline=True)
         await interaction.followup.send(embed=confirm)
 
     # ── /kick ─────────────────────────────────────────────────────────────────
